@@ -36,11 +36,15 @@ function startServer() {
     if (ok) console.log('🚀 Database auto-setup completed');
     else console.error('⚠️ Database auto-setup FAILED — API will serve errors until DB is reachable.');
 
-    app.listen(PORT, () => {
+    const server = app.listen(PORT, () => {
       console.log('========================================');
       console.log('  Foodie Hub Backend Server Running');
       console.log(`  http://localhost:${PORT}/api`);
       console.log('========================================');
+    });
+    server.on('error', (err) => {
+      console.error('❌ Server failed to start:', err && (err.message || err.code || String(err)));
+      process.exit(1);
     });
   })();
 }
@@ -64,6 +68,7 @@ app.get('/api/foods', async (req, res) => {
     const result = await query(
       `SELECT f.id,
               f.id AS food_id,
+              f.name,
               f.name AS food_name,
               f.description,
               f.price,
@@ -72,6 +77,7 @@ app.get('/api/foods', async (req, res) => {
               f.rating,
               f.food_type,
               f.is_best_seller,
+              f.category,
               f.category AS category_name,
               f.category_id
        FROM food_items f
@@ -101,12 +107,14 @@ app.get('/api/categories', async (req, res) => {
 app.post('/api/register', async (req, res) => {
   try {
     const { name, email, password, phone_no, address } = req.body;
-    if (!name || !email || !password) {
+    const trimmedName = name ? String(name).trim() : '';
+    const trimmedEmail = email ? String(email).trim() : '';
+    if (!trimmedName || !trimmedEmail || !password) {
       return res.status(400).json({ message: 'Name, email, and password are required' });
     }
 
     // Check if email already exists
-    const existing = await query('SELECT id FROM users WHERE email = ?', [email]);
+    const existing = await query('SELECT id FROM users WHERE email = ?', [trimmedEmail]);
     if (existing.length > 0) {
       return res.status(400).json({ message: 'Email already registered. Please login.' });
     }
@@ -114,10 +122,13 @@ app.post('/api/register', async (req, res) => {
     const hashedPassword = bcrypt.hashSync(String(password), 10);
     const result = await query(
       'INSERT INTO users (name, email, password, phone_no, address) VALUES (?, ?, ?, ?, ?)',
-      [name, email, hashedPassword, phone_no || null, address || null]
+      [trimmedName, trimmedEmail, hashedPassword, phone_no ? String(phone_no).trim() : null, address || null]
     );
     res.status(201).json({ message: 'Registration successful', user_id: result.insertId });
   } catch (err) {
+    if (err.errno === 1062) {
+      return res.status(400).json({ message: 'Email already registered. Please login.' });
+    }
     console.error('POST /api/register error:', err.message);
     res.status(500).json({ message: 'Registration failed', error: err.message });
   }
@@ -182,20 +193,26 @@ app.post('/api/login', async (req, res) => {
 app.post('/api/cart', async (req, res) => {
   try {
     const { food_id, price, quantity, user_id } = req.body;
-    const qty = quantity || 1;
-    const total = parseFloat(parseFloat(price).toFixed(2)) * qty;
+    const parsedFoodId = parseInt(food_id, 10);
+    const parsedPrice = parseFloat(price);
+    if (!parsedFoodId || isNaN(parsedPrice) || parsedPrice < 0) {
+      return res.status(400).json({ message: 'Valid food_id and price are required' });
+    }
+    const qty = Math.max(1, parseInt(quantity, 10) || 1);
+    const unitPrice = parseFloat(parsedPrice.toFixed(2));
+    const total = parseFloat((unitPrice * qty).toFixed(2));
 
     // Check if item already in cart for this user
     if (user_id) {
       const existing = await query(
         'SELECT * FROM cart WHERE user_id = ? AND food_id = ?',
-        [user_id, food_id]
+        [user_id, parsedFoodId]
       );
       if (existing.length > 0) {
         const newQty = existing[0].quantity + qty;
         await query(
           'UPDATE cart SET quantity = ?, total = ? WHERE id = ?',
-          [newQty, parseFloat((parseFloat(price) * newQty).toFixed(2)), existing[0].id]
+          [newQty, parseFloat((unitPrice * newQty).toFixed(2)), existing[0].id]
         );
         return res.json({ message: 'Cart updated', cart_id: existing[0].id });
       }
@@ -203,7 +220,7 @@ app.post('/api/cart', async (req, res) => {
 
     const result = await query(
       'INSERT INTO cart (user_id, food_id, quantity, price, total) VALUES (?, ?, ?, ?, ?)',
-      [user_id || null, food_id, qty, parseFloat(parseFloat(price).toFixed(2)), total]
+      [user_id || null, parsedFoodId, qty, unitPrice, total]
     );
     res.status(201).json({ message: 'Item added to cart', cart_id: result.insertId });
   } catch (err) {
@@ -212,74 +229,126 @@ app.post('/api/cart', async (req, res) => {
   }
 });
 
-// ---- Create an order ----
-app.post('/api/orders', async (req, res) => {
-  const client = await getConnection();
+// ---- Helper promises for mysql2 PoolConnection transactions ----
+function clientQuery(client, sql, params = []) {
+  return new Promise((resolve, reject) => {
+    client.query(sql, params, (err, result) => (err ? reject(err) : resolve(result)));
+  });
+}
+
+function beginTransaction(client) {
+  return new Promise((resolve, reject) => {
+    client.beginTransaction((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function commitTransaction(client) {
+  return new Promise((resolve, reject) => {
+    client.commit((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function rollbackTransaction(client) {
+  return new Promise((resolve) => {
+    client.rollback(() => resolve());
+  });
+}
+
+// ---- Create an order (shared by /api/orders and /api/checkout) ----
+async function handleCreateOrder(req, res) {
+  let client;
+  let inTransaction = false;
   try {
     const {
       customer_name, email, phone, address, payment_method,
       items, user_id
     } = req.body;
 
-    if (!customer_name || !phone || !items || items.length === 0) {
+    if (!customer_name || !phone || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ message: 'Customer name, phone, and items are required' });
     }
 
-    // Calculate totals
+    // Validate and normalize order items
+    const normalizedItems = [];
     let subtotal = 0;
-    items.forEach(item => {
-      subtotal += parseFloat(parseFloat(item.price).toFixed(2)) * (item.quantity || 1);
-    });
+    for (const item of items) {
+      const itemName = item && item.item_name ? String(item.item_name).trim() : '';
+      const itemPrice = item ? parseFloat(item.price) : NaN;
+      const itemQty = item ? Math.max(1, parseInt(item.quantity, 10) || 1) : 0;
+      if (!itemName || isNaN(itemPrice) || itemPrice < 0 || itemQty < 1) {
+        return res.status(400).json({ message: 'Each order item must have a valid name, price, and quantity' });
+      }
+      const unitPrice = parseFloat(itemPrice.toFixed(2));
+      const itemSubtotal = parseFloat((unitPrice * itemQty).toFixed(2));
+      subtotal += itemSubtotal;
+      normalizedItems.push({
+        food_item_id: item.food_item_id ? parseInt(item.food_item_id, 10) || null : null,
+        item_name: itemName,
+        quantity: itemQty,
+        price: unitPrice,
+        subtotal: itemSubtotal
+      });
+    }
+
     subtotal = parseFloat(subtotal.toFixed(2));
     const tax = parseFloat((subtotal * 0.05).toFixed(2));
     const delivery_fee = subtotal > 0 ? 40 : 0;
     const total_amount = parseFloat((subtotal + tax + delivery_fee).toFixed(2));
-
     const payMethod = payment_method || 'cod';
 
-    await client.beginTransaction();
+    client = await getConnection();
+    await beginTransaction(client);
+    inTransaction = true;
 
-    // Insert order
-    const orderResult = await new Promise((resolve, reject) => {
-      client.query(
-        `INSERT INTO orders (user_id, customer_name, email, phone, address, subtotal, tax, delivery_fee, total_amount, payment_method, item_count)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [user_id || null, customer_name, email || null, phone, address || null, subtotal, tax, delivery_fee, total_amount, payMethod, items.length],
-        (err, result) => (err ? reject(err) : resolve(result))
-      );
-    });
+    const orderResult = await clientQuery(
+      client,
+      `INSERT INTO orders (user_id, customer_name, email, phone, address, subtotal, tax, delivery_fee, total_amount, payment_method, item_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        user_id || null,
+        String(customer_name).trim(),
+        email ? String(email).trim() : null,
+        String(phone).trim().slice(0, 15),
+        address ? String(address).trim() : null,
+        subtotal,
+        tax,
+        delivery_fee,
+        total_amount,
+        payMethod,
+        normalizedItems.length
+      ]
+    );
     const orderId = orderResult.insertId;
 
-    // Insert order items
-    for (const item of items) {
-      const itemSubtotal = parseFloat((parseFloat(item.price) * (item.quantity || 1)).toFixed(2));
-      await new Promise((resolve, reject) => {
-        client.query(
-          `INSERT INTO order_items (order_id, food_item_id, item_name, quantity, price, subtotal)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [orderId, item.food_item_id || null, item.item_name, item.quantity || 1, parseFloat(parseFloat(item.price).toFixed(2)), itemSubtotal],
-          (err, result) => (err ? reject(err) : resolve(result))
-        );
-      });
+    for (const item of normalizedItems) {
+      await clientQuery(
+        client,
+        `INSERT INTO order_items (order_id, food_item_id, item_name, quantity, price, subtotal)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [orderId, item.food_item_id, item.item_name, item.quantity, item.price, item.subtotal]
+      );
     }
 
-    // Clear user's synced cart for this order
     if (user_id) {
-      await new Promise((resolve, reject) => {
-        client.query('DELETE FROM cart WHERE user_id = ?', [user_id], (err, r) => (err ? reject(err) : resolve(r)));
-      });
+      await clientQuery(client, 'DELETE FROM cart WHERE user_id = ?', [user_id]);
     }
 
-    await client.commit();
+    await commitTransaction(client);
+    inTransaction = false;
     res.status(201).json({ message: 'Order placed successfully', order_id: orderId, total_amount });
   } catch (err) {
-    try { await client.rollback(); } catch (e) {}
-    console.error('POST /api/orders error:', err.message);
+    if (client && inTransaction) {
+      await rollbackTransaction(client);
+    }
+    console.error('POST /api/orders error:', err && (err.message || err.code || String(err)));
     res.status(500).json({ message: 'Failed to place order', error: err.message });
   } finally {
-    client.release();
+    if (client) client.release();
   }
-});
+}
+
+app.post('/api/orders', handleCreateOrder);
+app.post('/api/checkout', handleCreateOrder);
 
 // ---- Get orders for a user ----
 app.get('/api/orders', async (req, res) => {
@@ -383,12 +452,18 @@ app.put('/api/user/profile/:id', async (req, res) => {
     if (!name || !email || !phone_no) {
       return res.status(400).json({ message: 'Name, email, and phone are required' });
     }
-    await query(
+    const result = await query(
       'UPDATE users SET name = ?, email = ?, phone_no = ?, address = ? WHERE id = ?',
-      [name, email, phone_no, address || null, req.params.id]
+      [String(name).trim(), String(email).trim(), String(phone_no).trim(), address || null, req.params.id]
     );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
     res.json({ message: 'Profile updated successfully' });
   } catch (err) {
+    if (err.errno === 1062) {
+      return res.status(400).json({ message: 'Email already in use by another account' });
+    }
     console.error('PUT /api/user/profile/:id error:', err.message);
     res.status(500).json({ message: 'Failed to update profile', error: err.message });
   }
@@ -398,6 +473,12 @@ app.put('/api/user/profile/:id', async (req, res) => {
 app.put('/api/user/password/:id', async (req, res) => {
   try {
     const { current_password, new_password } = req.body;
+    if (!current_password || !new_password) {
+      return res.status(400).json({ message: 'Current password and new password are required' });
+    }
+    if (String(new_password).length < 6) {
+      return res.status(400).json({ message: 'New password must be at least 6 characters' });
+    }
     const users = await query('SELECT password FROM users WHERE id = ?', [req.params.id]);
     if (users.length === 0) {
       return res.status(404).json({ message: 'User not found' });
@@ -442,6 +523,9 @@ function adminAuth(req, res, next) {
 app.post('/api/admin/login', async (req, res) => {
   try {
     const { email, password } = req.body;
+    if (!email || !password) {
+      return res.status(400).json({ message: 'Email and password are required' });
+    }
     const admins = await query('SELECT * FROM admins WHERE email = ?', [email]);
     if (admins.length === 0) {
       return res.status(401).json({ message: 'Admin not found' });
@@ -489,7 +573,10 @@ app.put('/api/admin/orders/:id/status', adminAuth, async (req, res) => {
     if (!order_status || !valid.includes(order_status)) {
       return res.status(400).json({ message: 'Invalid order status' });
     }
-    await query('UPDATE orders SET order_status = ? WHERE id = ?', [order_status, req.params.id]);
+    const result = await query('UPDATE orders SET order_status = ? WHERE id = ?', [order_status, req.params.id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
     res.json({ message: 'Order status updated successfully' });
   } catch (err) {
     console.error('PUT /api/admin/orders/:id/status error:', err.message);
@@ -530,37 +617,47 @@ app.get('/api/admin/contacts', adminAuth, async (req, res) => {
   }
 });
 
+// ---- Shared helper: resolve or create category id ----
+async function findOrCreateCategoryId(categoryName) {
+  const catName = (categoryName && String(categoryName).trim()) || 'General';
+  const cats = await query('SELECT id FROM categories WHERE category_name = ?', [catName]);
+  if (cats.length > 0) {
+    return { catName, catId: cats[0].id };
+  }
+  const r = await query('INSERT INTO categories (category_name) VALUES (?)', [catName]);
+  return { catName, catId: r.insertId };
+}
+
 // ---- Add a food item (admin) ----
 app.post('/api/admin/foods', adminAuth, async (req, res) => {
   try {
     const { name, price, category, food_type, description, image_url, rating, is_best_seller } = req.body;
-    if (!name || !price) {
-      return res.status(400).json({ message: 'Name and price are required' });
+    const trimmedName = name ? String(name).trim() : '';
+    const parsedPrice = parseFloat(price);
+    if (!trimmedName || price === undefined || price === null || isNaN(parsedPrice) || parsedPrice < 0) {
+      return res.status(400).json({ message: 'Valid name and price are required' });
     }
-    const catName = category || 'General';
-    // Find or create category
-    let cats = await query('SELECT id FROM categories WHERE category_name = ?', [catName]);
-    let catId = null;
-    if (cats.length > 0) {
-      catId = cats[0].id;
-    } else {
-      const r = await query('INSERT INTO categories (category_name) VALUES (?)', [catName]);
-      catId = r.insertId;
-    }
+    const { catName, catId } = await findOrCreateCategoryId(category);
     const defaultImg = 'https://images.unsplash.com/photo-1504674900247-0877df9cc836?ixlib=rb-4.0.3&auto=format&fit=crop&w=600&q=80';
+    const imgUrl = (image_url && String(image_url).trim()) || defaultImg;
+    const parsedRating = (rating !== undefined && rating !== null && rating !== '' && !isNaN(parseFloat(rating)))
+      ? parseFloat(parseFloat(rating).toFixed(1))
+      : 4.5;
+    const ftype = food_type === 'Non-Veg' ? 'Non-Veg' : 'Veg';
+
     const result = await query(
       `INSERT INTO food_items (name, description, price, image_url, image, rating, category, category_id, food_type, is_best_seller)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        name,
+        trimmedName,
         description || '',
-        parseFloat(parseFloat(price).toFixed(2)),
-        image_url || defaultImg,
-        image_url || defaultImg,
-        rating || 4.5,
+        parseFloat(parsedPrice.toFixed(2)),
+        imgUrl,
+        imgUrl,
+        parsedRating,
         catName,
         catId,
-        food_type || 'Veg',
+        ftype,
         is_best_seller ? true : false
       ]
     );
@@ -575,32 +672,40 @@ app.post('/api/admin/foods', adminAuth, async (req, res) => {
 app.put('/api/admin/foods/:id', adminAuth, async (req, res) => {
   try {
     const { name, price, category, food_type, description, image_url, rating, is_best_seller } = req.body;
-    const catName = category || 'General';
-    // Find or create category
-    let cats = await query('SELECT id FROM categories WHERE category_name = ?', [catName]);
-    let catId = null;
-    if (cats.length > 0) {
-      catId = cats[0].id;
-    } else {
-      const r = await query('INSERT INTO categories (category_name) VALUES (?)', [catName]);
-      catId = r.insertId;
+    const trimmedName = name ? String(name).trim() : '';
+    const parsedPrice = parseFloat(price);
+    if (!trimmedName || price === undefined || price === null || isNaN(parsedPrice) || parsedPrice < 0) {
+      return res.status(400).json({ message: 'Valid name and price are required' });
     }
-    await query(
-      `UPDATE food_items
-       SET name = ?, description = ?, price = ?, category = ?, category_id = ?, food_type = ?, rating = ?, is_best_seller = ?
-       WHERE id = ?`,
-      [
-        name || '',
-        description || '',
-        parseFloat(parseFloat(price).toFixed(2)),
-        catName,
-        catId,
-        food_type || 'Veg',
-        rating || 4.5,
-        is_best_seller ? true : false,
-        req.params.id
-      ]
-    );
+    const { catName, catId } = await findOrCreateCategoryId(category);
+    const parsedRating = (rating !== undefined && rating !== null && rating !== '' && !isNaN(parseFloat(rating)))
+      ? parseFloat(parseFloat(rating).toFixed(1))
+      : 4.5;
+    const ftype = food_type === 'Non-Veg' ? 'Non-Veg' : 'Veg';
+
+    let sql = `UPDATE food_items
+       SET name = ?, description = ?, price = ?, category = ?, category_id = ?, food_type = ?, rating = ?, is_best_seller = ?`;
+    const params = [
+      trimmedName,
+      description || '',
+      parseFloat(parsedPrice.toFixed(2)),
+      catName,
+      catId,
+      ftype,
+      parsedRating,
+      is_best_seller ? true : false
+    ];
+    if (image_url && String(image_url).trim()) {
+      sql += `, image = ?, image_url = ?`;
+      params.push(String(image_url).trim(), String(image_url).trim());
+    }
+    sql += ` WHERE id = ?`;
+    params.push(req.params.id);
+
+    const result = await query(sql, params);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ message: 'Food item not found' });
+    }
     res.json({ message: 'Food item updated successfully' });
   } catch (err) {
     console.error('PUT /api/admin/foods/:id error:', err.message);
@@ -611,7 +716,10 @@ app.put('/api/admin/foods/:id', adminAuth, async (req, res) => {
 // ---- Delete a food item (admin) ----
 app.delete('/api/admin/foods/:id', adminAuth, async (req, res) => {
   try {
-    await query('DELETE FROM food_items WHERE id = ?', [req.params.id]);
+    const result = await query('DELETE FROM food_items WHERE id = ?', [req.params.id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ message: 'Food item not found' });
+    }
     res.json({ message: 'Food item deleted successfully' });
   } catch (err) {
     console.error('DELETE /api/admin/foods/:id error:', err.message);
@@ -622,11 +730,11 @@ app.delete('/api/admin/foods/:id', adminAuth, async (req, res) => {
 // ---- Add a category (admin) ----
 app.post('/api/admin/categories', adminAuth, async (req, res) => {
   try {
-    const { category_name } = req.body;
-    if (!category_name) {
+    const catName = req.body.category_name ? String(req.body.category_name).trim() : '';
+    if (!catName) {
       return res.status(400).json({ message: 'Category name is required' });
     }
-    const result = await query('INSERT INTO categories (category_name) VALUES (?)', [category_name]);
+    const result = await query('INSERT INTO categories (category_name) VALUES (?)', [catName]);
     res.status(201).json({ message: 'Category added successfully', category_id: result.insertId });
   } catch (err) {
     console.error('POST /api/admin/categories error:', err.message);
@@ -640,7 +748,10 @@ app.post('/api/admin/categories', adminAuth, async (req, res) => {
 // ---- Delete a category (admin) ----
 app.delete('/api/admin/categories/:id', adminAuth, async (req, res) => {
   try {
-    await query('DELETE FROM categories WHERE id = ?', [req.params.id]);
+    const result = await query('DELETE FROM categories WHERE id = ?', [req.params.id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ message: 'Category not found' });
+    }
     res.json({ message: 'Category deleted successfully' });
   } catch (err) {
     console.error('DELETE /api/admin/categories/:id error:', err.message);
@@ -666,13 +777,13 @@ app.get('/api/debugdb', async (req, res) => {
     steps: {}
   };
   const { pool: dbPool } = require('./db');
-  const cfg = dbPool.config;
-  info.connectionConfig = {
-    host: cfg.connectionConfig.host,
-    port: cfg.connectionConfig.port,
-    user: cfg.connectionConfig.user,
-    database: cfg.connectionConfig.database,
-  };
+  const cfg = dbPool && dbPool.config && dbPool.config.connectionConfig;
+  info.connectionConfig = cfg ? {
+    host: cfg.host,
+    port: cfg.port,
+    user: cfg.user,
+    database: cfg.database,
+  } : null;
   try {
     await query('SELECT 1');
     info.steps.connection = 'ok';
@@ -722,55 +833,6 @@ app.use('/api', (req, res) => {
   res.status(404).json({ message: 'API route not found' });
 });
 
-/**
- * Calls the target API and automatically retries if a 429 rate limit is encountered.
- * 
- * @param {string} url - The target API URL
- * @param {object} options - Fetch options (headers, body, method, etc.)
- * @param {number} maxRetries - Maximum number of retry attempts (default: 3)
- * @param {number} initialDelay - Base delay in milliseconds (default: 5000ms / 5s)
- */
-async function fetchWithRetry(url, options, maxRetries = 3, initialDelay = 5000) {
-  let delay = initialDelay;
-
-  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-    try {
-      const response = await fetch(url, options);
-
-      // If rate limited (HTTP 429), trigger a retry loop
-      if (response.status === 429) {
-        console.warn(`[429 Rate Limit] Attempt ${attempt} failed. Retrying in ${delay / 1000}s...`);
-        
-        if (attempt > maxRetries) {
-          throw new Error("API rate limit exceeded. Max retries reached.");
-        }
-
-        // Wait out the cooldown period before retrying
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        
-        // Increase delay for subsequent retries (e.g. 5s -> 10s -> 20s)
-        delay *= 2; 
-        continue;
-      }
-
-      // If response is bad (non-200 and non-429), throw immediately
-      if (!response.ok) {
-        const errorData = await response.text();
-        throw new Error(`API Error (${response.status}): ${errorData}`);
-      }
-
-      // Successful response
-      return await response.json();
-
-    } catch (error) {
-      // Re-throw if it's the final attempt, otherwise let loop continue if caused by 429 logic
-      if (attempt > maxRetries || !error.message.includes("429")) {
-        throw error;
-      }
-    }
-  }
-}
-
-
-// Export for use in Vercel serverless (api/index.js)
+// Export for use in root server.js and Vercel serverless (api/index.js)
 module.exports = app;
+module.exports.startServer = startServer;

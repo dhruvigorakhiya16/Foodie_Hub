@@ -16,24 +16,22 @@ for /f "tokens=5" %%a in ('netstat -ano ^| find ":5000" ^| find "LISTENING"') do
 )
 echo   Done
 
-:: Run database migration
+:: Run database setup
 echo.
-echo [1/3] Running database migration...
-cd database
-node migrate.js 2>nul
-cd ..
+echo [1/3] Running database setup...
+cd backend
+node setup-db.js
 
-:: Navigate to backend and start server
+:: Start server
 echo.
 echo [2/3] Starting backend server on port 5000...
 echo.
 echo ========================================
 echo   Server starting at: http://localhost:5000
-echo   Open frontend/index.html in browser
+echo   Open http://localhost:5000/index.html in browser
 echo   Press Ctrl+C to stop the server
 echo ========================================
 echo.
-cd backend
 node server.js
 
 pause

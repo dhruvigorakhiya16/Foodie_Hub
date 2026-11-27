@@ -3,7 +3,6 @@
 
 $projectPath = "C:\Users\Rajvi\Desktop\Restaurant_Website"
 $backendPath = Join-Path $projectPath "backend"
-$databasePath = Join-Path $projectPath "database"
 
 # Set window title
 $host.UI.RawUI.WindowTitle = "Restaurant Backend Server"
@@ -22,11 +21,11 @@ if ($existing) {
     Write-Host "  Stopped existing process on port 5000" -ForegroundColor Green
 }
 
-# Step 1: Run database migration (ignore errors if already migrated)
-Write-Host "[1/2] Running database migration..." -ForegroundColor Yellow
-Set-Location $databasePath
-node migrate.js 2>&1 | Out-Null
-Write-Host "  Migration complete" -ForegroundColor Green
+# Step 1: Run database setup (creates tables & seeds if needed)
+Write-Host "[1/2] Running database setup..." -ForegroundColor Yellow
+Set-Location $backendPath
+node setup-db.js
+Write-Host "  Database setup complete" -ForegroundColor Green
 Write-Host ""
 
 # Step 2: Start the backend server
@@ -34,7 +33,7 @@ Write-Host "[2/2] Starting backend server on port 5000..." -ForegroundColor Gree
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Server: http://localhost:5000" -ForegroundColor White
-Write-Host "  Open: frontend/index.html in browser" -ForegroundColor White
+Write-Host "  Open: http://localhost:5000/index.html in browser" -ForegroundColor White
 Write-Host "  Press Ctrl+C to stop" -ForegroundColor White
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""

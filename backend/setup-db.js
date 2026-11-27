@@ -269,21 +269,24 @@ async function setupDatabase() {
       console.log(`✅ ${foods.length} food items seeded`);
     } else {
       console.log(`ℹ️ Food items already present (${foodCount})`);
-      // Repair: reset every food item's image to its category's guaranteed-good image.
-      // This overwrites any broken/wrong images (e.g. random dog photos) with a
-      // verified food photo so the menu always looks correct.
+      // Repair only items with missing/empty image URLs so admin edits are preserved
       let updated = 0;
       for (const [name, desc, price, rating, category, ftype, best] of foods) {
         const imgs = CATEGORY_IMG[category] || [IMG.fallback];
         const idx = (catCounter[category] = (catCounter[category] || 0) + 1) % imgs.length;
         const image = imgs[idx];
         const r = await query(
-          `UPDATE food_items SET image = ?, image_url = ? WHERE name = ?`,
+          `UPDATE food_items
+           SET image = COALESCE(NULLIF(image, ''), ?),
+               image_url = COALESCE(NULLIF(image_url, ''), ?)
+           WHERE name = ? AND (image IS NULL OR image = '' OR image_url IS NULL OR image_url = '')`,
           [image, image, name]
         );
         updated += r.affectedRows || 0;
       }
-      console.log(`✅ Updated images for ${updated} food items (reliable food photos)`);
+      if (updated > 0) {
+        console.log(`✅ Repaired missing images for ${updated} food items`);
+      }
     }
 
     // Seed admin (bcrypt-hashed)
@@ -295,21 +298,25 @@ async function setupDatabase() {
         ['Admin', 'adminfoodiehub@gmail.com', hashedPassword, 'admin']
       );
       console.log('✅ Admin seeded: adminfoodiehub@gmail.com / admin1234');
-} else {
+    } else {
       console.log('ℹ️ Admin already exists');
     }
 
     console.log('✅ Database setup complete!');
     return true;
   } catch (err) {
-    console.error('❌ Error setting up database:', err.message);
+    console.error('❌ Error setting up database:', err && (err.message || err.code || String(err)));
     return false;
   }
 }
 
 // Run setup automatically when executed directly (node setup-db.js)
 if (require.main === module) {
-  setupDatabase().finally(() => pool.end());
+  setupDatabase()
+    .then((ok) => {
+      pool.end();
+      process.exit(ok ? 0 : 1);
+    });
 }
 
 module.exports = setupDatabase;
