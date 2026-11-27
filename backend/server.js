@@ -722,5 +722,55 @@ app.use('/api', (req, res) => {
   res.status(404).json({ message: 'API route not found' });
 });
 
+/**
+ * Calls the target API and automatically retries if a 429 rate limit is encountered.
+ * 
+ * @param {string} url - The target API URL
+ * @param {object} options - Fetch options (headers, body, method, etc.)
+ * @param {number} maxRetries - Maximum number of retry attempts (default: 3)
+ * @param {number} initialDelay - Base delay in milliseconds (default: 5000ms / 5s)
+ */
+async function fetchWithRetry(url, options, maxRetries = 3, initialDelay = 5000) {
+  let delay = initialDelay;
+
+  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    try {
+      const response = await fetch(url, options);
+
+      // If rate limited (HTTP 429), trigger a retry loop
+      if (response.status === 429) {
+        console.warn(`[429 Rate Limit] Attempt ${attempt} failed. Retrying in ${delay / 1000}s...`);
+        
+        if (attempt > maxRetries) {
+          throw new Error("API rate limit exceeded. Max retries reached.");
+        }
+
+        // Wait out the cooldown period before retrying
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        
+        // Increase delay for subsequent retries (e.g. 5s -> 10s -> 20s)
+        delay *= 2; 
+        continue;
+      }
+
+      // If response is bad (non-200 and non-429), throw immediately
+      if (!response.ok) {
+        const errorData = await response.text();
+        throw new Error(`API Error (${response.status}): ${errorData}`);
+      }
+
+      // Successful response
+      return await response.json();
+
+    } catch (error) {
+      // Re-throw if it's the final attempt, otherwise let loop continue if caused by 429 logic
+      if (attempt > maxRetries || !error.message.includes("429")) {
+        throw error;
+      }
+    }
+  }
+}
+
+
 // Export for use in Vercel serverless (api/index.js)
 module.exports = app;
